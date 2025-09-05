@@ -9094,7 +9094,10 @@ int main(int argc, char** argv) {
         }else if (!strcmp(optarg, "SNMP")) {
           extract_requests = &extract_requests_SNMP;
           extract_response_codes = &extract_response_codes_SNMP;
-        } else {
+        }else if (!strcmp(optarg, "S7COMM")) {  // 添加S7comm协议分支
+  	  extract_requests = extract_requests_s7comm;
+  	  extract_response_codes = extract_response_codes_s7comm;        
+	} else {
           FATAL("%s protocol is not supported yet!", optarg);
         }
 

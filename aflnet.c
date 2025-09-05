@@ -11,6 +11,15 @@
 #include "alloc-inl.h"
 #include "aflnet.h"
 
+#define TPKT_HEADER_LEN 4
+#define COTP_HEADER_MIN_LEN 3
+#define S7COMM_MIN_LEN 10
+
+static unsigned int get_tpkt_length(const unsigned char* buf,unsigned int buf_size){
+  if(buf_size < TPKT_HEADER_LEN) return 0;
+  return (buf[2] << 8 ) | buf[3];
+}
+
 // Mapping from original state IDs to compact IDs starting from 1
 
 static u32 message_code_counter = 0;
@@ -40,6 +49,109 @@ u32 get_mapped_message_code (u32 ori_message_code){
   }
 
   return mapped_message_code;
+}
+ 
+region_t* extract_requests_s7comm(unsigned char* buf, unsigned int buf_size, unsigned int* region_count_ref) {
+  *region_count_ref = 0;
+  if (buf_size == 0) return NULL;
+
+  region_t* regions = NULL;
+  unsigned int current_pos = 0;
+
+  while (current_pos < buf_size) {
+    // 1. 解析TPKT头部获取帧总长度
+    unsigned int tpkt_len = get_tpkt_length(buf + current_pos, buf_size - current_pos);
+    if (tpkt_len == 0 || tpkt_len < TPKT_HEADER_LEN) {
+      // 无效TPKT帧，停止解析（避免无限循环）
+      break;
+    }
+
+    // 2. 检查当前剩余数据是否足够容纳整个TPKT帧
+    if (current_pos + tpkt_len > buf_size) {
+      break;
+    }
+
+    // 3. 验证COTP和S7comm部分的最小长度
+    unsigned int cotp_s7comm_len = tpkt_len - TPKT_HEADER_LEN;  // TPKT头部之后的长度
+    if (cotp_s7comm_len < COTP_HEADER_MIN_LEN + S7COMM_MIN_LEN) {
+      current_pos += tpkt_len;  // 跳过无效帧
+      continue;
+    }
+
+    // 4. 记录当前帧作为一个独立区域
+    (*region_count_ref)++;
+    regions = realloc(regions, *region_count_ref * sizeof(region_t));
+    regions[*region_count_ref - 1].start_byte = current_pos;
+    regions[*region_count_ref - 1].end_byte = tpkt_len;
+
+    // 5. 移动到下一帧
+    current_pos += tpkt_len;
+  }
+
+  return regions;
+}
+
+// 提取S7comm响应中的状态码（返回码+功能码组合）
+unsigned int* extract_response_codes_s7comm(unsigned char* buf, unsigned int buf_size, unsigned int* state_count_ref) {
+  *state_count_ref = 0;
+  if (buf_size == 0) return NULL;
+
+  unsigned int* state_sequence = NULL;
+  unsigned int current_pos = 0;
+
+  while (current_pos < buf_size) {
+    // 1. 解析TPKT头部获取帧总长度
+    unsigned int tpkt_len = get_tpkt_length(buf + current_pos, buf_size - current_pos);
+    if (tpkt_len == 0 || tpkt_len < TPKT_HEADER_LEN) {
+      break;
+    }
+
+    // 2. 检查帧完整性
+    if (current_pos + tpkt_len > buf_size) {
+      break;
+    }
+
+    // 3. 定位到S7comm头部（跳过TPKT和COTP头部）
+    unsigned int cotp_start = current_pos + TPKT_HEADER_LEN;
+    // COTP头部长度：第2字节为长度字段（仅对COTP数据单元有效）
+    unsigned int cotp_len = buf[cotp_start + 1] + 2;  // +2是因为长度字段不包含自身和类型字段
+    if (cotp_start + cotp_len > current_pos + tpkt_len) {
+      current_pos += tpkt_len;
+      continue;
+    }
+
+    // 4. 定位S7comm头部（TPKT + COTP之后）
+    unsigned int s7comm_start = cotp_start + cotp_len;
+    unsigned int s7comm_available = current_pos + tpkt_len - s7comm_start;
+    if (s7comm_available < S7COMM_MIN_LEN) {
+      current_pos += tpkt_len;
+      continue;
+    }
+
+    // 5. 提取S7comm功能码（第7字节）和返回码（第8字节）
+    // S7comm头部结构（简化）：
+    // 字节0-1：协议ID（0x3230为S7comm）
+    // 字节2：消息类型（0x03为响应）
+    // 字节6：功能码（Function Code）
+    // 字节7：返回码（Return Code，0x00为成功）
+    if (buf[s7comm_start] == 0x32 && buf[s7comm_start + 1] == 0x30 &&  // 验证协议ID
+        buf[s7comm_start + 2] == 0x03) {  // 验证为响应消息
+      
+      unsigned char function_code = buf[s7comm_start + 6];
+      unsigned char return_code = buf[s7comm_start + 7];
+      // 组合功能码和返回码作为状态码（高8位功能码，低8位返回码）
+      unsigned int state_code = (function_code << 8) | return_code;
+
+      (*state_count_ref)++;
+      state_sequence = realloc(state_sequence, *state_count_ref * sizeof(unsigned int));
+      state_sequence[*state_count_ref - 1] = state_code;
+    }
+
+    // 6. 移动到下一帧
+    current_pos += tpkt_len;
+  }
+
+  return state_sequence;
 }
 
 // Protocol-specific functions for extracting requests and responses
